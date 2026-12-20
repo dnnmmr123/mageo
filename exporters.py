@@ -15,6 +15,7 @@ def compute_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     with_gps = [r for r in records if r.get("has_gps")]
     sources = Counter(r.get("source") or "none" for r in with_gps)
     altitudes = [float(r["altitude_m"]) for r in with_gps if r.get("altitude_m") is not None]
+    dup_groups = {r.get("duplicate_group") for r in with_gps if r.get("duplicate_group")}
 
     return {
         "total_files": total,
@@ -24,6 +25,8 @@ def compute_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
         "sources": dict(sources),
         "altitude_min_m": min(altitudes) if altitudes else None,
         "altitude_max_m": max(altitudes) if altitudes else None,
+        "duplicate_groups": len(dup_groups),
+        "duplicated_files": sum(1 for r in with_gps if r.get("duplicate_group")),
     }
 
 
@@ -35,19 +38,23 @@ def write_geojson(records: list[dict[str, Any]], output_path: Path) -> None:
         coords = [r["longitude"], r["latitude"]]
         if r.get("altitude_m") is not None:
             coords.append(r["altitude_m"])
+        props: dict[str, Any] = {
+            "file": r["file"],
+            "source": r.get("source"),
+            "timestamp_utc": r.get("timestamp_utc"),
+            "camera_make": r.get("camera_make"),
+            "camera_model": r.get("camera_model"),
+            "location": r.get("location"),
+            "duplicate_group": r.get("duplicate_group"),
+            "warnings": r.get("warnings") or [],
+        }
+        if "distance_km" in r:
+            props["distance_km"] = r["distance_km"]
         features.append(
             {
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": coords},
-                "properties": {
-                    "file": r["file"],
-                    "source": r.get("source"),
-                    "timestamp_utc": r.get("timestamp_utc"),
-                    "camera_make": r.get("camera_make"),
-                    "camera_model": r.get("camera_model"),
-                    "location": r.get("location"),
-                    "warnings": r.get("warnings") or [],
-                },
+                "properties": props,
             }
         )
     payload = {"type": "FeatureCollection", "features": features}
@@ -61,7 +68,17 @@ def write_kml(records: list[dict[str, Any]], output_path: Path) -> None:
         if not r.get("has_gps"):
             continue
         name = escape(Path(r["file"]).name)
-        desc_parts = [p for p in [r.get("location"), r.get("timestamp_utc"), r.get("source")] if p]
+        desc_parts = [
+            p
+            for p in [
+                r.get("location"),
+                r.get("timestamp_utc"),
+                f"dup={r['duplicate_group']}" if r.get("duplicate_group") else None,
+                f"dist={r['distance_km']}km" if "distance_km" in r else None,
+                r.get("source"),
+            ]
+            if p
+        ]
         desc = escape(" | ".join(str(p) for p in desc_parts) or r["file"])
         coords = f"{r['longitude']},{r['latitude']}"
         if r.get("altitude_m") is not None:
@@ -92,6 +109,8 @@ def write_csv(records: list[dict[str, Any]], output_path: Path) -> None:
         "latitude",
         "longitude",
         "altitude_m",
+        "distance_km",
+        "duplicate_group",
         "speed_kmh",
         "bearing_deg",
         "timestamp_utc",
