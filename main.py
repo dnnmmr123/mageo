@@ -1,5 +1,6 @@
+
 #!/usr/bin/env python3
-"""mageo — CLI для извлечения, обогащения и экспорта геоданных из фотографий."""
+"""mageo — CLI для извлечения, фильтрации, проверки дублей и экспорта геоданных."""
 
 from __future__ import annotations
 
@@ -10,7 +11,14 @@ from pathlib import Path
 
 from exporters import compute_summary, write_csv, write_geojson, write_gpx, write_kml
 from extractor import SUPPORTED_EXTENSIONS, extract_geo
-from geocoder import compute_bounding_box, enrich_records_with_geocoding
+from geocoder import (
+    compute_bounding_box,
+    enrich_records_with_geocoding,
+    filter_by_date_range,
+    filter_by_radius,
+    find_coordinate_duplicates,
+    parse_lat_lon,
+)
 
 
 def collect_files(target: Path, recursive: bool = True) -> list[Path]:
@@ -37,6 +45,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default="pillow,exifread,exiftool,xmp-text",
         help="Список источников через запятую",
+    )
+    parser.add_argument("--from-date", type=str, help="Нижняя граница даты (YYYY-MM-DD или ISO)")
+    parser.add_argument("--to-date", type=str, help="Верхняя граница даты (YYYY-MM-DD или ISO)")
+    parser.add_argument("--near", type=str, help="Центр поиска в формате 'lat,lon'")
+    parser.add_argument("--radius-km", type=float, help="Радиус поиска в километрах (с --near)")
+    parser.add_argument(
+        "--duplicates",
+        action="store_true",
+        help="Найти дубликаты координат и пометить duplicate_group",
+    )
+    parser.add_argument(
+        "--dup-tolerance-m",
+        type=float,
+        default=15.0,
+        help="Допуск дубликата координат в метрах (по умолчанию 15)",
+    )
+    parser.add_argument(
+        "--duplicates-only",
+        action="store_true",
+        help="Оставить в выводе только записи из групп дубликатов",
     )
     parser.add_argument("--reverse", action="store_true", help="Обратное геокодирование (Nominatim)")
     parser.add_argument(
@@ -69,6 +97,30 @@ def main() -> int:
     if args.only_gps:
         records = [r for r in records if r.get("has_gps")]
 
+    if args.from_date or args.to_date:
+        try:
+            records = filter_by_date_range(records, args.from_date, args.to_date)
+        except ValueError as exc:
+            print(f"Ошибка фильтра даты: {exc}", file=sys.stderr)
+            return 2
+
+    if args.near or args.radius_km is not None:
+        if not args.near or args.radius_km is None:
+            print("Для фильтра по радиусу укажите оба флага: --near и --radius-km", file=sys.stderr)
+            return 2
+        try:
+            c_lat, c_lon = parse_lat_lon(args.near)
+            records = filter_by_radius(records, c_lat, c_lon, args.radius_km)
+        except ValueError as exc:
+            print(f"Ошибка фильтра радиуса: {exc}", file=sys.stderr)
+            return 2
+
+    dup_report = None
+    if args.duplicates or args.duplicates_only:
+        dup_report = find_coordinate_duplicates(records, tolerance_m=args.dup_tolerance_m)
+        if args.duplicates_only:
+            records = [r for r in records if r.get("duplicate_group")]
+
     if args.reverse:
         enrich_records_with_geocoding(records, cache_path=args.cache_file)
 
@@ -82,7 +134,8 @@ def main() -> int:
         write_gpx(records, args.gpx)
 
     if args.json:
-        print(json.dumps(records, ensure_ascii=False, indent=2))
+        payload = {"records": records, "duplicates": dup_report} if dup_report else records
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     for item in records:
@@ -91,6 +144,10 @@ def main() -> int:
                 f"{item['file']} -> {item['latitude']}, {item['longitude']} "
                 f"[{item['source']}]"
             )
+            if "distance_km" in item:
+                line += f" dist={item['distance_km']}km"
+            if item.get("duplicate_group"):
+                line += f" dup={item['duplicate_group']}"
             if item.get("altitude_m") is not None:
                 line += f" alt={item['altitude_m']}m"
             if item.get("location"):
@@ -98,6 +155,13 @@ def main() -> int:
             print(line)
         else:
             print(f"{item['file']} -> нет GPS ({item['error']})")
+
+    if dup_report:
+        print(
+            f"\nДубликаты (допуск {dup_report['tolerance_m']} м): "
+            f"групп={dup_report['duplicate_groups_count']}, "
+            f"файлов={dup_report['duplicated_files_count']}"
+        )
 
     if args.summary:
         summary = compute_summary(records)
